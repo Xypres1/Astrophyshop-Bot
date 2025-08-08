@@ -1,0 +1,670 @@
+import discord
+from discord.ext import commands, tasks
+from discord import app_commands
+import asyncio
+from datetime import datetime, timedelta
+import random
+
+# Ustawiamy uprawnienia (intents)
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+intents.guilds = True
+intents.invites = True
+
+# Ustawiamy prefiks komend na "!"
+bot = commands.Bot(command_prefix='!', intents=intents)
+
+giveaway_participants = {}
+sticky_messages = {}
+
+# UWAGA: ZMIEŃ TEN NUMER NA ID KANAŁU, NA KTÓRYM CHCESZ WYSYŁAĆ !bump
+bump_channel_id = 1399539506981503047
+
+@bot.event
+async def on_ready():
+    print(f'Bot został zalogowany jako {bot.user.name}')
+    print('-------------------------')
+    # Ogólna synchronizacja komend slash
+    try:
+        synced = await bot.tree.sync()
+        print(f"Zsynchronizowano {len(synced)} komend slash.")
+    except Exception as e:
+        print(e)
+    if not check_giveaways.is_running():
+        check_giveaways.start()
+    # Rozpoczęcie pętli bump
+    if not bump_channel_id == 123456789012345678:
+        auto_bump.start()
+    else:
+        print("Brak skonfigurowanego kanału do auto-bumping. Pomijam.")
+
+# Pętla zadaniowa do automatycznego wysyłania !bump co 2 godziny
+@tasks.loop(minutes=120)
+async def auto_bump():
+    channel = bot.get_channel(bump_channel_id)
+    if channel:
+        await channel.send("Cześć, serwer gotowy do bumpa! Wpiszcie /bump, aby pomóc w promocji serwera. Dziękujemy!")
+        print(f"Wysłano !bump na kanale {channel.name}")
+
+# Zdarzenie śledzące dołączenie nowego użytkownika
+@bot.event
+async def on_member_join(member):
+    invites_before = await member.guild.invites()
+
+    inviter = None
+    invites_after = await member.guild.invites()
+    for new_invite in invites_after:
+        for old_invite in invites_before:
+            if new_invite.code == old_invite.code and new_invite.uses > old_invite.uses:
+                inviter = new_invite.inviter
+                break
+        if inviter:
+            break
+    
+    if inviter:
+        with open("invites.txt", "a") as f:
+            f.write(f"{inviter.id},{member.id},{member.name},active\n")
+        print(f"Nowy członek {member.name} dołączył, zaproszony przez {inviter.name}.")
+
+# Zdarzenie śledzące opuszczenie serwera przez użytkownika
+@bot.event
+async def on_member_remove(member):
+    with open("invites.txt", "r") as f:
+        lines = f.readlines()
+    with open("invites.txt", "w") as f:
+        for line in lines:
+            parts = line.strip().split(',')
+            if len(parts) > 1 and parts[1] == str(member.id):
+                f.write(f"{parts[0]},{parts[1]},{parts[2]},left\n")
+            else:
+                f.write(line)
+    print(f"Członek {member.name} opuścił serwer. Zaktualizowano status w invites.txt.")
+
+# Komenda slash /invitelist
+@bot.tree.command(name="invitelist", description="Wyświetla listę osób zaproszonych przez wybranego użytkownika.")
+@app_commands.describe(user="Użytkownik, którego zaproszenia chcesz sprawdzić")
+async def invitelist_command(interaction: discord.Interaction, user: discord.Member):
+    invited_users = []
+    total_active_invites = 0
+
+    try:
+        with open("invites.txt", "r") as f:
+            for line in f:
+                parts = line.strip().split(',')
+                if len(parts) == 4:
+                    inviter_id, invited_id, invited_name, status = parts
+                    if inviter_id == str(user.id):
+                        invited_users.append({'id': invited_id, 'name': invited_name, 'status': status})
+                        if status == "active":
+                            total_active_invites += 1
+    except FileNotFoundError:
+        await interaction.response.send_message("Plik `invites.txt` nie został znaleziony.", ephemeral=True)
+        return
+
+    if not invited_users:
+        await interaction.response.send_message(f"Użytkownik **{user.name}** nie zaprosił jeszcze żadnych osób.", ephemeral=True)
+        return
+
+    embed = discord.Embed(
+        title=f"Lista zaproszonych przez {user.name}",
+        description=f"Łączna liczba aktywnych zaproszeń: **{total_active_invites}**",
+        color=discord.Color.green()
+    )
+    
+    invited_list_str = ""
+    for invited in invited_users:
+        status_emoji = "✅" if invited['status'] == "active" else "❌"
+        invited_list_str += f"{status_emoji} **{invited['name']}** - Status: {invited['status'].capitalize()}\n"
+    
+    if invited_list_str:
+        embed.add_field(name="Zaproszone osoby", value=invited_list_str, inline=False)
+    
+    await interaction.response.send_message(embed=embed)
+
+# --- Giveaway Commands ---
+
+# Klasa widoku dla przycisków konkursu
+class GiveawayView(discord.ui.View):
+    def __init__(self, message_id, prize, winners_count, end_time):
+        super().__init__(timeout=None)
+        self.message_id = message_id
+        self.prize = prize
+        self.winners_count = winners_count
+        self.end_time = end_time
+
+    @discord.ui.button(label="Dołącz do konkursu", style=discord.ButtonStyle.green, custom_id="join_giveaway")
+    async def join_giveaway_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        giveaway = giveaway_participants.get(self.message_id)
+        if giveaway is None:
+            await interaction.response.send_message("Ten konkurs już się zakończył.", ephemeral=True)
+            return
+
+        if interaction.user.id in giveaway["participants"]:
+            await interaction.response.send_message("Już dołączyłeś/aś do tego konkursu!", ephemeral=True)
+        else:
+            giveaway["participants"].append(interaction.user.id)
+            await interaction.response.send_message("Dołączyłeś/aś do konkursu!", ephemeral=True)
+    
+    @discord.ui.button(label="Lista uczestników", style=discord.ButtonStyle.blurple, custom_id="list_participants")
+    async def list_participants_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        giveaway = giveaway_participants.get(self.message_id)
+        if giveaway is None:
+            await interaction.response.send_message("Ten konkurs już się zakończył.", ephemeral=True)
+            return
+        
+        participants_count = len(giveaway["participants"])
+        participants_names = [bot.get_user(uid).mention for uid in giveaway["participants"] if bot.get_user(uid)]
+        
+        embed = discord.Embed(
+            title=f"Lista uczestników konkursu na: {self.prize}",
+            description=f"Liczba uczestników: {participants_count}\n\n" + "\n".join(participants_names) if participants_names else "Brak uczestników.",
+            color=discord.Color.blue()
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+# Komenda slash /giveaway create
+@bot.tree.command(name="giveaway", description="Tworzy konkurs")
+@app_commands.describe(
+    wygrana="Co jest nagrodą w konkursie?",
+    czas_trwania="Jak długo ma trwać konkurs? (np. 10m, 1h, 2d)",
+    ile_wygranych="Ile osób ma wygrać?",
+    kanal="Na którym kanale ma się wyświetlić konkurs?"
+)
+@commands.has_permissions(manage_guild=True)
+async def giveaway_create(interaction: discord.Interaction, wygrana: str, czas_trwania: str, ile_wygranych: int, kanal: discord.TextChannel):
+    if ile_wygranych < 1:
+        await interaction.response.send_message("Liczba zwycięzców musi być większa niż 0.", ephemeral=True)
+        return
+    
+    try:
+        time_amount = int(czas_trwania[:-1])
+        time_unit = czas_trwania[-1].lower()
+        if time_unit == 's':
+            delta = timedelta(seconds=time_amount)
+        elif time_unit == 'm':
+            delta = timedelta(minutes=time_amount)
+        elif time_unit == 'h':
+            delta = timedelta(hours=time_amount)
+        elif time_unit == 'd':
+            delta = timedelta(days=time_amount)
+        else:
+            await interaction.response.send_message("Niepoprawna jednostka czasu. Użyj 's', 'm', 'h' lub 'd'.", ephemeral=True)
+            return
+    except (ValueError, IndexError):
+        await interaction.response.send_message("Niepoprawny format czasu. Poprawny to np. '10m'.", ephemeral=True)
+        return
+
+    end_time = datetime.now() + delta
+    end_timestamp = int(end_time.timestamp())
+
+    embed = discord.Embed(
+        title=f"🎉 KONKURS! 🎉",
+        description=f"**Wygrana:** {wygrana}\n"
+                    f"**Liczba zwycięzców:** {ile_wygranych}\n"
+                    f"**Zakończenie:** <t:{end_timestamp}:R>\n\n"
+                    f"Kliknij **'Dołącz do konkursu'**, aby wziąć udział!",
+        color=discord.Color.gold()
+    )
+    embed.set_footer(text=f"Konkurs stworzony przez {interaction.user.name}")
+    
+    giveaway_message = await kanal.send(embed=embed)
+    view = GiveawayView(giveaway_message.id, wygrana, ile_wygranych, end_time)
+    await giveaway_message.edit(view=view)
+    
+    giveaway_participants[giveaway_message.id] = {
+        "participants": [],
+        "prize": wygrana,
+        "winners_count": ile_wygranych,
+        "end_time": end_time,
+        "channel_id": kanal.id,
+        "message_id": giveaway_message.id
+    }
+    
+    await interaction.response.send_message(f"Konkurs na **{wygrana}** został utworzony na kanale {kanal.mention}.", ephemeral=True)
+
+# Komenda slash /reroll
+@bot.tree.command(name="reroll", description="Losuje nowego zwycięzcę w zakończonym konkursie")
+@app_commands.describe(message_id="ID wiadomości z zakończonym konkursem")
+@commands.has_permissions(manage_guild=True)
+async def reroll_command(interaction: discord.Interaction, message_id: str):
+    try:
+        msg_id = int(message_id)
+    except ValueError:
+        await interaction.response.send_message("Nieprawidłowy ID wiadomości.", ephemeral=True)
+        return
+
+    giveaway_data = giveaway_participants.get(msg_id)
+    
+    if giveaway_data:
+        participants = giveaway_data.get("participants", [])
+        winners_count = giveaway_data.get("winners_count", 0)
+        
+        if not participants:
+            await interaction.response.send_message("Brak uczestników do przelosowania.", ephemeral=True)
+            return
+
+        new_winners = random.sample(participants, min(winners_count, len(participants)))
+        winners_mentions = [bot.get_user(uid).mention for uid in new_winners if bot.get_user(uid)]
+        
+        await interaction.response.send_message(f"Nowi zwycięzcy konkursu na **{giveaway_data['prize']}**: {', '.join(winners_mentions)} 🎉")
+    else:
+        await interaction.response.send_message("Nie znaleziono danych dla tego konkursu. Upewnij się, że podałeś ID wiadomości, a nie link.", ephemeral=True)
+
+# Zadanie sprawdzające, czy konkursy się zakończyły
+@tasks.loop(minutes=1)
+async def check_giveaways():
+    now = datetime.now()
+    giveaways_to_remove = []
+    
+    for message_id, data in giveaway_participants.items():
+        if now > data["end_time"]:
+            channel = bot.get_channel(data["channel_id"])
+            if channel:
+                try:
+                    message = await channel.fetch_message(message_id)
+                    
+                    participants = data.get("participants", [])
+                    if participants:
+                        winners = random.sample(participants, min(data["winners_count"], len(participants)))
+                        winners_mentions = [bot.get_user(uid).mention for uid in winners if bot.get_user(uid)]
+
+                        embed = discord.Embed(
+                            title=f"🎉 KONKURS ZAKOŃCZONY! 🎉",
+                            description=f"**Wygrana:** {data['prize']}\n\n"
+                                        f"**Zwycięzcy:** {', '.join(winners_mentions)}",
+                            color=discord.Color.green()
+                        )
+                        await message.edit(embed=embed, view=None)
+                        
+                        await channel.send(f"Gratulacje dla {', '.join(winners_mentions)}! Wygrali {data['prize']} 🎉")
+                    else:
+                        embed = discord.Embed(
+                            title=f"🎉 KONKURS ZAKOŃCZONY! 🎉",
+                            description=f"**Wygrana:** {data['prize']}\n\n"
+                                        f"Brak uczestników.",
+                            color=discord.Color.red()
+                        )
+                        await message.edit(embed=embed, view=None)
+                        
+                except discord.NotFound:
+                    print(f"Wiadomość z konkursem o ID {message_id} nie została znaleziona.")
+            
+            giveaways_to_remove.append(message_id)
+            
+    for message_id in giveaways_to_remove:
+        if message_id in giveaway_participants:
+            del giveaway_participants[message_id]
+
+# Zdarzenie on_message do odświeżania sticky message
+@bot.event
+async def on_message(message):
+    if message.author == bot.user or message.content.startswith('!'):
+        await bot.process_commands(message)
+        return
+    
+    channel_id = message.channel.id
+    
+    if channel_id in sticky_messages:
+        old_message_id = sticky_messages[channel_id]
+        
+        try:
+            old_message = await message.channel.fetch_message(old_message_id)
+            await old_message.delete()
+        except discord.NotFound:
+            print(f"Stara wiadomość sticky o ID {old_message_id} nie została znaleziona. Kontynuuję.")
+        
+        new_message = await message.channel.send(old_message.content)
+        sticky_messages[channel_id] = new_message.id
+        
+    await bot.process_commands(message)
+
+# Komenda !stick
+@bot.command(name='stick')
+@commands.has_permissions(manage_messages=True)
+async def stick_command(ctx, *, message_content: str):
+    """
+    Tworzy 'lepką' wiadomość na kanale, która zawsze będzie na końcu.
+    Użycie: !stick <wiadomość>
+    """
+    
+    channel_id = ctx.channel.id
+    
+    if channel_id in sticky_messages:
+        old_message_id = sticky_messages[channel_id]
+        try:
+            old_message = await ctx.channel.fetch_message(old_message_id)
+            await old_message.delete()
+        except discord.NotFound:
+            print(f"Stara wiadomość o ID {old_message_id} nie została znaleziona. Kontynuuję.")
+        
+    await ctx.message.delete()
+    new_message = await ctx.send(message_content)
+    sticky_messages[channel_id] = new_message.id
+
+# Komenda !unstick
+@bot.command(name='unstick')
+@commands.has_permissions(manage_messages=True)
+async def unstick_command(ctx):
+    """
+    Odlepia 'lepką' wiadomość z danego kanału.
+    Użycie: !unstick
+    """
+    channel_id = ctx.channel.id
+
+    if channel_id in sticky_messages:
+        old_message_id = sticky_messages[channel_id]
+        try:
+            old_message = await ctx.channel.fetch_message(old_message_id)
+            await old_message.delete()
+        except discord.NotFound:
+            pass
+        
+        del sticky_messages[channel_id]
+        await ctx.message.delete()
+        await ctx.send("Wiadomość została odlepiona z tego kanału.", delete_after=5)
+    else:
+        await ctx.message.delete()
+        await ctx.send("Na tym kanale nie ma żadnej przyklejonej wiadomości.", ephemeral=True)
+
+# --- Pozostałe komendy i klasy z poprzedniej wersji ---
+
+# Klasa widoku z przyciskiem do zamykania ticketu
+class CloseTicketView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Zamknij Ticket", style=discord.ButtonStyle.red)
+    async def close_ticket_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        is_owner = False
+        channel_name_parts = interaction.channel.name.split("-")
+        if len(channel_name_parts) > 1:
+            ticket_owner_name = "-".join(channel_name_parts[1:])
+            if ticket_owner_name == interaction.user.name.lower().replace(" ", "-"):
+                is_owner = True
+        
+        if interaction.user.guild_permissions.manage_channels or is_owner:
+            embed = discord.Embed(
+                title="Potwierdzenie",
+                description="Czy na pewno chcesz zamknąć ten ticket?",
+                color=discord.Color.orange()
+            )
+            await interaction.response.send_message(embed=embed, view=ConfirmCloseView(), ephemeral=True)
+        else:
+            await interaction.response.send_message("Nie masz uprawnień do zamknięcia tego ticketu!", ephemeral=True)
+
+# Klasa widoku z przyciskiem potwierdzenia zamknięcia
+class ConfirmCloseView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+    
+    @discord.ui.button(label="Potwierdź zamknięcie", style=discord.ButtonStyle.red, emoji="❌")
+    async def confirm_close_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.channel.delete(reason=f"Ticket został zamknięty przez {interaction.user.name}")
+
+# Klasa modalu (okna dialogowego) dla opcji "Zakup"
+class ZakupModal(discord.ui.Modal, title="Formularz Zamówienia"):
+    ilosc = discord.ui.TextInput(
+        label="Ilość",
+        placeholder="Wpisz ilość, np. 1",
+        required=True,
+        style=discord.TextStyle.short
+    )
+    rzecz = discord.ui.TextInput(
+        label="Rzecz, którą chcesz kupić",
+        placeholder="Wpisz nazwę produktu",
+        required=True,
+        style=discord.TextStyle.short
+    )
+    metoda = discord.ui.TextInput(
+        label="Metoda płatności",
+        placeholder="Wybierz metodę płatności",
+        required=True,
+        style=discord.TextStyle.short
+    )
+    
+    async def on_submit(self, interaction: discord.Interaction):
+        category = discord.utils.get(interaction.guild.categories, name="TICKETS")
+        if not category:
+            category = await interaction.guild.create_category("TICKETS")
+
+        overwrites = {
+            interaction.guild.default_role: discord.PermissionOverwrite(read_messages=False),
+            interaction.user: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+            interaction.guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+        }
+        
+        channel_name = f'zakup-{interaction.user.name.lower().replace(" ", "-")}'
+        channel = await category.create_text_channel(channel_name, overwrites=overwrites)
+        
+        await interaction.response.send_message(f"Utworzono ticket! Został on stworzony w kanale {channel.mention}.", ephemeral=True)
+
+        embed = discord.Embed(
+            title="Otworzyłeś ticket! - Zamówienie",
+            description=f"Witaj {interaction.user.mention}! Poniżej znajdziesz podsumowanie Twojego zamówienia. Czekaj na odpowiedź administracji.",
+            color=discord.Color.blue()
+        )
+        embed.add_field(name="Ilość", value=self.ilosc.value, inline=False)
+        embed.add_field(name="Rzecz", value=self.rzecz.value, inline=False)
+        embed.add_field(name="Metoda płatności", value=self.metoda.value, inline=False)
+        
+        await channel.send(embed=embed, view=CloseTicketView())
+
+# Klasa modalu dla opcji "Pomoc"
+class PomocModal(discord.ui.Modal, title="Formularz Pomocy"):
+    problem = discord.ui.TextInput(
+        label="Opisz swój problem",
+        placeholder="Wpisz tutaj szczegóły swojego problemu...",
+        required=True,
+        style=discord.TextStyle.paragraph
+    )
+    
+    async def on_submit(self, interaction: discord.Interaction):
+        category = discord.utils.get(interaction.guild.categories, name="TICKETS")
+        if not category:
+            category = await interaction.guild.create_category("TICKETS")
+
+        overwrites = {
+            interaction.guild.default_role: discord.PermissionOverwrite(read_messages=False),
+            interaction.user: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+            interaction.guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+        }
+        
+        channel_name = f'pomoc-{interaction.user.name.lower().replace(" ", "-")}'
+        channel = await category.create_text_channel(channel_name, overwrites=overwrites)
+        
+        await interaction.response.send_message(f"Utworzono ticket! Został on stworzony w kanale {channel.mention}.", ephemeral=True)
+
+        embed = discord.Embed(
+            title="Otworzyłeś ticket! - Problem",
+            description=f"Witaj {interaction.user.mention}! Czekaj na odpowiedź administracji.",
+            color=discord.Color.blue()
+        )
+        embed.add_field(name="Opis problemu", value=self.problem.value, inline=False)
+        
+        await channel.send(embed=embed, view=CloseTicketView())
+
+# Klasa widoku (View) z menu do wyboru opcji ticketu
+class TicketView(discord.ui.View):
+    def __init__(self, bot):
+        super().__init__(timeout=None)
+        self.bot = bot
+    
+    @discord.ui.select(
+        placeholder="❌ | Nie wybrałeś/aś żadnej kategorii.",
+        options=[
+            discord.SelectOption(
+                label="Zakup",
+                description="Kliknij, aby otworzyć Ticket z Wymianą",
+                emoji="<:Shp:1403094211108143246>",
+                value="zakup_ticket"
+            ),
+            discord.SelectOption(
+                label="Pomoc",
+                description="Kliknij, aby otworzyć Ticket z Pomocą",
+                emoji="<:Staff:1403094389592428624>",
+                value="pomoc_ticket"
+            )
+        ]
+    )
+    async def select_callback(self, interaction: discord.Interaction, select: discord.ui.Select):
+        selected_option = select.values[0]
+        
+        for channel in interaction.guild.channels:
+            if channel.name.startswith(f'zakup-{interaction.user.name.lower().replace(" ", "-")}') or \
+               channel.name.startswith(f'pomoc-{interaction.user.name.lower().replace(" ", "-")}'):
+                await interaction.response.send_message(f"Masz już otwarty ticket w kanale {channel.mention}!", ephemeral=True)
+                return
+
+        if selected_option == "zakup_ticket":
+            await interaction.response.send_modal(ZakupModal())
+        elif selected_option == "pomoc_ticket":
+            await interaction.response.send_modal(PomocModal())
+
+# Komenda do tworzenia panelu ticketów
+@bot.command(name='ticketpanel')
+@commands.has_permissions(manage_channels=True)
+async def ticketpanel_command(ctx):
+    embed = discord.Embed(
+        title="🎫 AstrophyShop × STWÓRZ TICKET",
+        description="Jeżeli chcesz stworzyć ticketa, to wybierz opcję z poniższego menu.",
+        color=discord.Color.dark_teal()
+    )
+    await ctx.send(embed=embed, view=TicketView(bot=bot))
+
+# NOWA KOMENDA !tickettabel
+@bot.command(name='tickettabel')
+async def tickettabel_command(ctx):
+    embed = discord.Embed(
+        title="Tickety",
+        color=discord.Color.from_rgb(255, 165, 0)
+    )
+    embed.add_field(name="1. Jak poprawnie wypełnić ticket", value="W polu **Ilość** wpisujcie wyłącznie cyfry – np. 1, 2. Prosimy, nie używajcie liter.", inline=False)
+    embed.add_field(name="\u200b", value="W sekcji **Metoda płatności** podajcie pełną informację, np.: `22 zł BLIK kod`.\nJeśli kupujecie więcej niż jedną rzecz, prosimy o zsumowanie kwoty i wpisanie łącznej ceny.", inline=False)
+    embed.set_footer(text="Dziękujemy za staranność!")
+    
+    await ctx.send(embed=embed)
+
+# KOMENDA DO ZAMYKANIA TICKETÓW
+@bot.command(name='close')
+@commands.has_permissions(manage_channels=True)
+async def close_command(ctx):
+    if "zakup-" in ctx.channel.name or "pomoc-" in ctx.channel.name:
+        await ctx.send("Ticket zostanie zamknięty za 10 sekund.", delete_after=10)
+        await ctx.channel.delete(reason="Ticket został zamknięty.")
+    else:
+        await ctx.send("Ta komenda może być użyta tylko w kanale ticketu!", delete_after=10)
+
+# KOMENDY Z OFERTAMI
+@bot.command(name='grow')
+async def grow_command(ctx):
+    embed = discord.Embed(
+        title="Grow a Garden",
+        color=discord.Color.green()
+    )
+    embed.add_field(name="\u200b", value="Queen Bee <:arrow:1403070750780293263> 10zl", inline=False)
+    embed.add_field(name="\u200b", value="DragonFly <:arrow:1403070750780293263> 10zl", inline=False)
+    embed.add_field(name="\u200b", value="ButterFly <:arrow:1403070750780293263> 21zl", inline=False)
+    embed.add_field(name="\u200b", value="Disco Bee <:arrow:1403070750780293263> 31zl", inline=False)
+    embed.add_field(name="\u200b", value="T-Rex <:arrow:1403070750780293263> 11zl", inline=False)
+    embed.add_field(name="\u200b", value="Spinosaurus <:arrow:1403070750780293263> 15zl", inline=False)
+    embed.add_field(name="\u200b", value="Octopus <:arrow:1403070750780293263> 11zl", inline=False)
+    embed.add_field(name="\u200b", value="Corrupted Kitsune <:arrow:1403070750780293263> 7zl", inline=False)
+    
+    await ctx.send(embed=embed)
+
+@bot.command(name='capcut')
+async def capcut_command(ctx):
+    embed = discord.Embed(
+        title="<:Capcut:1403096496118693958>CapCut Pro",
+        color=discord.Color.blue()
+    )
+    embed.add_field(name="\u200b", value="<:Capcut:1403096496118693958>1m <:arrow:1403070750780293263> 17zl", inline=False)
+    await ctx.send(embed=embed)
+
+@bot.command(name='chgpt')
+async def chgpt_command(ctx):
+    embed = discord.Embed(
+        title="<:cht:1403096571972681728> ChatGPT+",
+        color=discord.Color.dark_purple()
+    )
+    embed.add_field(name="\u200b", value="<:cht:1403096571972681728> 3m <:arrow:1403070750780293263> 25zl", inline=False)
+    embed.add_field(name="\u200b", value="<:cht:1403096571972681728> 6m <:arrow:1403070750780293263> 50zl", inline=False)
+    embed.add_field(name="\u200b", value="<:cht:1403096571972681728> LifeTime <:arrow:1403070750780293263> 70zl", inline=False)
+    await ctx.send(embed=embed)
+
+@bot.command(name='strm')
+async def strm_command(ctx):
+    embed = discord.Embed(
+        title="str!m!ng",
+        color=discord.Color.red()
+    )
+    embed.add_field(name="\u200b", value="<:netf:1403096282666373211>N3tfl1x prywatny profil <:arrow:1403070750780293263> 17zl", inline=False)
+    embed.add_field(name="\u200b", value="<:primevideo:1403096640885231698>Pr1me V1de0 1m <:arrow:1403070750780293263> 10zl", inline=False)
+    embed.add_field(name="\u200b", value="<:primevideo:1403096640885231698>Pr1me V1de0 6m <:arrow:1403070750780293263> 25zl", inline=False)
+    embed.add_field(name="\u200b", value="<:dsney:1403062820379299870>D1sn3y+ 2m <:arrow:1403070750780299870> 15zl", inline=False)
+    embed.add_field(name="\u200b", value="<:yt:1403096240421339206>pr3m1um 1m <:arrow:1403070750780293263> 8zl", inline=False)
+    await ctx.send(embed=embed)
+
+@bot.command(name='scbst')
+async def scbst_command(ctx):
+    embed = discord.Embed(
+        title="Social b00st",
+        color=discord.Color.from_rgb(255, 0, 100)
+    )
+    embed.add_field(name="\u200b", value="<:Tiktok:1403096424228323328>TikTok 1k Follow <:arrow:1403070750780293263> 16zl", inline=False)
+    embed.add_field(name="\u200b", value="<:Tiktok:1403096424228323328>TikTok 1k Views <:arrow:1403070750780293263> 5zl", inline=False)
+    embed.add_field(name="\u200b", value="<:Tiktok:1403096424228323328>TikTok 1k Likes <:arrow:1403070750780293263> 5zl", inline=False)
+    embed.add_field(name="-------------------------", value="\u200b", inline=False)
+    embed.add_field(name="\u200b", value="<:yt:1403096240421339206>YouTube 1k Subscribers <:arrow:1403070750780293263> 15zl", inline=False)
+    embed.add_field(name="\u200b", value="<:yt:1403096240421339206>YouTube 1k Likes <:arrow:1403070750780293263> 8zl", inline=False)
+    embed.add_field(name="\u200b", value="<:yt:1403096240421339206>YouTube 1k Views <:arrow:1403070750780293263> 10zl", inline=False)
+    embed.add_field(name="-------------------------", value="\u200b", inline=False)
+    embed.add_field(name="\u200b", value="<:ig:1403096194124742716>Instagram 1k Followers <:arrow:1403070750780293263> 15zl", inline=False)
+    embed.add_field(name="\u200b", value="<:ig:1403096194124742716>Instagram 1k Likes <:arrow:1403070750780293263> 5zl", inline=False)
+    embed.add_field(name="coś innego? <#1399539494150996111>", value="\u200b", inline=False)
+    await ctx.send(embed=embed)
+
+@bot.command(name='ntr')
+async def ntr_command(ctx):
+    embed = discord.Embed(
+        title="<:ntro:1403096524707332257>N1tr0",
+        color=discord.Color.dark_blue()
+    )
+    embed.add_field(name="\u200b", value="<:ntro:1403096524707332257>basic 1m <:arrow:1403070750780293263> 11zl", inline=False)
+    embed.add_field(name="\u200b", value="<:ntro:1403096524707332257>nitro 1m <:arrow:1403070750780293263> 32zl", inline=False)
+    await ctx.send(embed=embed)
+
+@bot.command(name='sptf')
+async def sptf_command(ctx):
+    embed = discord.Embed(
+        title="<:Spf:1403096454079451308>Sp0tify",
+        color=discord.Color.from_rgb(30, 215, 96)
+    )
+    embed.add_field(name="\u200b", value="<:Spf:1403096454079451308>Sp0tify Pr3mium Legal Paid 3m <:arrow:1403070750780293263> 15zl", inline=False)
+    await ctx.send(embed=embed)
+
+@bot.command(name='svbst')
+async def svbst_command(ctx):
+    embed = discord.Embed(
+        title="<:ntro:1403096524707332257>Server b00st",
+        description="Produkt aktualnie wstrzymany!",
+        color=discord.Color.dark_magenta()
+    )
+    embed.add_field(name="\u200b", value="<:ntro:1403096524707332257>(x14) B00STY NA 1m <:arrow:1403070750780293263> 15zl", inline=False)
+    await ctx.send(embed=embed)
+
+@bot.command(name='mtdpl')
+async def mtdpl_command(ctx):
+    embed = discord.Embed(
+        title="Metody płatności",
+        color=discord.Color.gold()
+    )
+    embed.add_field(name="\u200b", value="<:Blik:1403096330057945149> przelew", inline=False)
+    embed.add_field(name="\u200b", value="<:PaySafeCard:1403096394255831151>(+10%) kod + paragon albo MyP4ysafec4rd", inline=False)
+    embed.add_field(name="\u200b", value="<:LTC:1403062392069292054> przelew", inline=False)
+    embed.add_field(name="\u200b", value="<:paypalff_better:1403096360516845568> znajomi i rodzina", inline=False)
+    embed.set_footer(text="min prowizja 4zl!")
+    await ctx.send(embed=embed)
+
+bot.run('MTQwMzA3NjQwMjc1MTg2NDkyMg.Gq9KcR.4JPHKMVh86MjW4IIHLRqSbzij-EcoxLJHPJxf0')
